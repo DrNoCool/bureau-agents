@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Agent, Etape, Etapes, Limit } from '../types'
+import type { Agent, Etape, Etapes, Jetons, Limit } from '../types'
 
 // La ville des agents. Le mod écoute la session (agents qui démarrent, outils
 // lancés, fin de travail) et écrit son état dans vue/sessions/<id>.js ; la page
@@ -10,6 +10,8 @@ import type { Agent, Etape, Etapes, Limit } from '../types'
 
 const PANE = 'bureau'
 const PORT = 8765
+// Qui tient cette session : la page l'écrit sur le bureau du gestionnaire.
+const ASSISTANT = 'claude'
 const ADRESSE = `http://127.0.0.1:${PORT}/bureau.html`
 
 const agents = atom({ plugin: 'bureau-agents', key: 'agents' } as const, [])
@@ -70,10 +72,8 @@ type Moteur = Parameters<typeof read>[0] & {
   clock: { now: () => Promise<number>; after: (ms: number, fn: () => void) => { cancel: () => void } }
   process: {
     run: (argv: readonly string[], init?: { cwd?: string; timeoutMs?: number }) => Promise<{ exitCode: number; stdout: string }>
-    spawn: (request: { argv: readonly string[] }) => AsyncGenerator<unknown, unknown>
   }
 }
-type Registre = Record<string, { projet: string; battement: number }>
 
 // Relus au démarrage et à chaque /bureau. Le mod vit dans mod/ ; les images,
 // le plan et la page vivent dans le dossier du projet, nommé par
@@ -162,33 +162,15 @@ function personnageDe(type: string): string {
 // demi-secondes. Il ne contient que les agents présents : c'est la page qui
 // décide, à son horloge, quand un nouveau venu entre et quand un absent va
 // remettre son travail puis sort. Le battement dit à la page que la session vit.
-// L'anti-veille : tant que Claude travaille, attend ses agents ou qu'un agent
-// tourne encore, le mod garde outils/rester_eveille.ps1 en marche ; au repos,
-// il l'arrête et l'ordinateur peut de nouveau se mettre en veille. Seule la
-// veille est bloquée : l'écran s'éteint et se verrouille comme d'habitude.
-let eveil: AsyncGenerator<unknown, unknown> | undefined
-
-function veiller($: Moteur, isActif: boolean): void {
+// Le reste vit dans outils/bureau.py, un programme à part : il sert la page, tient
+// le registre et l'anti-veille à partir de ces fichiers. Le mod vérifie seulement
+// qu'il tourne ; le bureau n'en a plus besoin une fois lancé, et il survit au mod.
+async function lancerBureau($: Moteur): Promise<void> {
   if (!dossier) return
-  if (isActif && !eveil) {
-    const script = `${dossier}/outils/rester_eveille.ps1`
-    const enfant = $.process.spawn({ argv: ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script] })
-    eveil = enfant
-    void (async () => {
-      try {
-        for await (const _ligne of enfant) {
-          // Le script note son signe de vie ; rien à en faire.
-        }
-      } catch {
-        // PowerShell absent ou script introuvable : la page dira « inactif ».
-      } finally {
-        if (eveil === enfant) eveil = undefined
-      }
-    })()
-  } else if (!isActif && eveil) {
-    // Quitter la boucle tue le script ; Windows rétablit alors la veille.
-    void eveil.return(undefined)
-    eveil = undefined
+  try {
+    await $.process.run(['python', `${dossier}/outils/bureau.py`, '--demarrer'], { cwd: dossier, timeoutMs: 15000 })
+  } catch {
+    // Python absent : le prochain essai dira la même chose, sans déranger.
   }
 }
 
@@ -203,11 +185,11 @@ async function publier($: Moteur, isFermee = false): Promise<void> {
       read($, journal),
       $.clock.now(),
     ])
-    veiller($, !isFermee && (m.isWorking || (m.attente ?? 0) > 0 || liste.some(a => a.leftAt === undefined)))
     // Un agent qui vient de finir reste dix secondes dans le fichier, marqué
     // « fini » : la page y lit sa conclusion avant de le faire partir.
     const etat = {
       projet,
+      assistant: ASSISTANT,
       fermee: isFermee,
       claude: { personnage: personnageDe('claude'), ...m },
       agents: liste
@@ -227,32 +209,6 @@ async function publier($: Moteur, isFermee = false): Promise<void> {
     )
   } catch {
     // La page garde le dernier état.
-  }
-}
-
-// Le registre (vue/registre.js) dit à la page quelles sessions existent.
-// Toutes les sessions l'écrivent : chacune s'y réinscrit à chaque battement,
-// ce qui répare une inscription perdue quand deux sessions écrivent en même temps.
-async function inscrire($: Moteur, isPresente: boolean): Promise<void> {
-  if (!dossier || !sessionId) return
-  const chemin = `${dossier}/vue/registre.js`
-  try {
-    let registre: Registre = {}
-    try {
-      const brut = await $.fs.read(chemin)
-      registre = JSON.parse(brut.slice(brut.indexOf('=') + 1, brut.lastIndexOf(';'))) as Registre
-    } catch {
-      // Pas encore de registre : on part de zéro.
-    }
-    const maintenant = await $.clock.now()
-    for (const [id, inscrit] of Object.entries(registre)) {
-      if (maintenant - inscrit.battement > 120000) delete registre[id]
-    }
-    if (isPresente) registre[sessionId] = { projet, battement: maintenant }
-    else delete registre[sessionId]
-    await $.fs.write(chemin, `window.BUREAU_REGISTRE = ${JSON.stringify(registre)};\n`)
-  } catch {
-    // La page retrouvera la session au prochain battement.
   }
 }
 
@@ -278,7 +234,6 @@ async function ouvrirMaison($: Moteur): Promise<void> {
     await update($, agents, () => [])
     await update($, journal, () => [])
     await update($, main, () => ({ isWorking: false }))
-    await inscrire($, true)
     await publier($)
   } catch {
     // Le prochain battement réessaiera.
@@ -355,6 +310,35 @@ function ligneLimites(liste: Limit[], maintenant: number): string {
 
 const EN_COURS = ['pending', 'running', 'waiting']
 
+// Les jetons d'une requête, ajoutés au compte d'un acteur. L'entrée d'une
+// requête se partage en trois : lue au plein prix, relue du cache, mise en cache.
+// L'écriture au cache a deux tarifs : cache d'une heure, ou de cinq minutes.
+// Si la requête n'en donne pas le partage, celui d'usage : une heure pour le
+// gestionnaire, cinq minutes pour un agent.
+type Usage = {
+  input_tokens?: number
+  cache_read_input_tokens?: number
+  cache_creation_input_tokens?: number
+  cache_creation?: { ephemeral_1h_input_tokens?: number }
+  output_tokens?: number
+}
+function ajouter(j: Jetons | undefined, u: Usage | undefined, isAgent: boolean): Jetons {
+  const ecrit = u?.cache_creation_input_tokens ?? 0
+  const uneHeure = u?.cache_creation?.ephemeral_1h_input_tokens
+  return {
+    neuf: (j?.neuf ?? 0) + (u?.input_tokens ?? 0),
+    relu: (j?.relu ?? 0) + (u?.cache_read_input_tokens ?? 0),
+    ecrit: (j?.ecrit ?? 0) + ecrit,
+    ecrit1h: (j?.ecrit1h ?? 0) + (typeof uneHeure === 'number' ? uneHeure : isAgent ? 0 : ecrit),
+    sortie: (j?.sortie ?? 0) + (u?.output_tokens ?? 0),
+  }
+}
+// Le compte de tous les acteurs de la session, par modèle.
+const parModele = (m: { parModele?: Record<string, Jetons> }, modele: string, u: Usage | undefined, isAgent: boolean) => ({
+  ...m.parModele,
+  [modele]: ajouter(m.parModele?.[modele], u, isAgent),
+})
+
 // Le journal : une ligne par agent lancé ou fini, fichier modifié, erreur
 // d'outil, demande de permission et commit. Les lectures n'y vont pas : elles
 // noieraient le reste. On en garde 50 ; la page montre les 15 dernières.
@@ -415,10 +399,30 @@ async function revenir($: Moteur, id: string): Promise<boolean> {
   return true
 }
 
+// Le dernier signe de vie de chaque agent (début de tour, requête au modèle,
+// outil), et combien de ses requêtes et outils sont encore en cours. Le ménage
+// s'en sert : un agent muet part de lui-même, même si Claude Code le dit encore
+// au travail (un agent fini puis réveillé par une tâche d'arrière-plan).
+const REPOS = 5 * 60000 // muet, sans rien en cours
+const PLAFOND = 60 * 60000 // muet, avec un outil ou une requête en cours
+const signes = new Map<string, { vu: number; enVol: number }>()
+
+async function signe($: Moteur, id: string, delta = 0): Promise<void> {
+  const s = signes.get(id) ?? { vu: 0, enVol: 0 }
+  signes.set(id, { vu: await $.clock.now(), enVol: Math.max(0, s.enVol + delta) })
+}
+
+// Ni celui qui attend ta permission, ni celui dont un agent travaille encore.
+function isEndormi(a: Agent, liste: Agent[], maintenant: number): boolean {
+  if (a.permission || liste.some(b => b.leftAt === undefined && b.parent === a.id)) return false
+  const s = signes.get(a.id)
+  return maintenant - (s?.vu ?? a.enteredAt) > ((s?.enVol ?? 0) > 0 ? PLAFOND : REPOS)
+}
+
 export const register: Register = on => {
   let menage: { cancel: () => void } | undefined
   let battement: { cancel: () => void } | undefined
-  let isServeurLance = false
+  let tours = 0
 
   on('session.start', async ($, e, next) => {
     await charger($)
@@ -466,37 +470,13 @@ export const register: Register = on => {
     })
     await relever($)
 
-    // Un mini-serveur web pour vue/ : le navigateur intégré de VS Code (Open
-    // Integrated Browser) n'ouvre que des adresses http. Il n'écoute que ce
-    // poste (127.0.0.1). Une seule session le tient ; les autres réessaient à
-    // chaque battement, pour prendre le relais quand elle se ferme.
-    const lancerServeur = () => {
-      if (!dossier || isServeurLance) return
-      isServeurLance = true
-      const vue = `${dossier}/vue`
-      void (async () => {
-        try {
-          const serveur = $.process.spawn({
-            argv: ['python', '-m', 'http.server', String(PORT), '--bind', '127.0.0.1', '--directory', vue],
-          })
-          for await (const _ligne of serveur) {
-            // Le serveur note chaque requête ; rien à en faire.
-          }
-        } catch {
-          // Python absent, ou port déjà pris par une autre session.
-        } finally {
-          isServeurLance = false
-        }
-      })()
-    }
-    lancerServeur()
-    await inscrire($, true)
+    void lancerBureau($)
     battement?.cancel()
     battement = $.clock.every(10000, () => {
       void reprendre($)
-      lancerServeur()
-      void inscrire($, true)
       void publier($)
+      // Une fois par minute : relance le bureau s'il a été arrêté.
+      if (++tours % 6 === 0) void lancerBureau($)
     })
     await $.command.register({
       name: 'bureau',
@@ -522,24 +502,25 @@ export const register: Register = on => {
     }
     await publier($)
 
-    // Filet de sécurité : un agent qui a fini sans qu'on l'entende part quand
-    // même, et ceux qui sont partis depuis longtemps quittent la liste.
+    // Filet de sécurité : un agent qui a fini sans qu'on l'entende, ou muet
+    // depuis trop longtemps, part quand même, et ceux qui sont partis depuis
+    // longtemps quittent la liste. Le ménage ne ramène personne : la liste de
+    // Claude Code peut garder « au travail » un agent qui a fini. Celui qui
+    // reprend pour vrai revient par son tour, sa requête ou son outil.
     menage?.cancel()
     menage = $.clock.every(3000, () => {
       void (async () => {
-        let [liste, vivants, maintenant] = await Promise.all([
+        const [liste, vivants, maintenant] = await Promise.all([
           read($, agents),
           $.agent.list(),
           $.clock.now(),
         ])
         const actifs = new Set(vivants.filter(v => EN_COURS.includes(v.status)).map(v => v.id))
-        // Un agent relancé qu'on n'a pas entendu reprendre revient quand même.
-        let revenus = false
-        for (const id of actifs) revenus = (await revenir($, id)) || revenus
-        if (revenus) liste = await read($, agents)
         const suite = liste
           .filter(a => a.leftAt === undefined || maintenant - a.leftAt < 15000)
-          .map(a => (a.leftAt === undefined && !actifs.has(a.id) ? { ...a, leftAt: maintenant } : a))
+          .map(a =>
+            a.leftAt === undefined && (!actifs.has(a.id) || isEndormi(a, liste, maintenant)) ? { ...a, leftAt: maintenant } : a,
+          )
         if (JSON.stringify(suite) !== JSON.stringify(liste)) {
           await update($, agents, () => suite)
           await publier($)
@@ -559,7 +540,7 @@ export const register: Register = on => {
       battement?.cancel()
       prochainReleve?.cancel()
     }
-    await Promise.all([publier($, true), inscrire($, false)])
+    await publier($, true)
     if (isContinue) {
       idFini = e.sessionId
       sessionId = undefined
@@ -582,6 +563,7 @@ export const register: Register = on => {
       rapport = `Python introuvable ; la ville garde ses images d'avant. (${String(err)})`
     }
     await charger($)
+    await lancerBureau($)
     await publier($)
     $.ui.invalidate('ui.render')
     await $.ui.open({ id: PANE, title: 'Bureau' })
@@ -607,21 +589,32 @@ export const register: Register = on => {
   // Pour un agent : la fiche de sa carte (modèle, effort, requêtes, contexte,
   // jetons écrits).
   on('turn.step', async function* ($, e, next) {
-    const r = yield* next(e)
+    if (e.agentId !== undefined) {
+      await signe($, e.agentId, 1)
+      if (await revenir($, e.agentId)) await publier($)
+    }
+    let r
+    try {
+      r = yield* next(e)
+    } finally {
+      if (e.agentId !== undefined) await signe($, e.agentId, -1)
+    }
     if (e.agentId === undefined) {
       const maintenant = await $.clock.now()
       const effort = e.effort === undefined ? undefined : String(e.effort)
       const out = r.usage?.output_tokens ?? 0
-      await update($, main, m => ({ ...m, modele: e.model, effort, reponse: maintenant, req: (m.req ?? 0) + 1, out: (m.out ?? 0) + out }))
+      await update($, main, m => ({ ...m, modele: e.model, effort, reponse: maintenant, req: (m.req ?? 0) + 1, out: (m.out ?? 0) + out, jetons: ajouter(m.jetons, r.usage, false), parModele: parModele(m, e.model, r.usage, false) }))
       await publier($)
     } else {
       const u = r.usage
+      // Le total des agents vit chez le gestionnaire : il survit à leur départ.
+      await update($, main, m => ({ ...m, jetonsAgents: ajouter(m.jetonsAgents, u, true), parModele: parModele(m, e.model, u, true) }))
       const effort = e.effort === undefined ? undefined : String(e.effort)
       const ctx = u ? u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens : undefined
       await update($, agents, liste =>
         liste.map(a =>
           a.id === e.agentId
-            ? { ...a, modele: e.model, effort, req: (a.req ?? 0) + 1, ctx: ctx ?? a.ctx, out: (a.out ?? 0) + (u?.output_tokens ?? 0) }
+            ? { ...a, modele: e.model, effort, req: (a.req ?? 0) + 1, ctx: ctx ?? a.ctx, out: (a.out ?? 0) + (u?.output_tokens ?? 0), jetons: ajouter(a.jetons, u, true) }
             : a,
         ),
       )
@@ -647,6 +640,7 @@ export const register: Register = on => {
         parent: e.parentAgentId,
       }
       connus.set(id, fiche)
+      await signe($, id)
       await noter($, `→ ${nomDe(fiche.type)} · ${e.description || fiche.description}`)
       // L'agent tourne déjà : sa première action a pu le remettre dans la liste
       // (revenir). Il garde alors sa place.
@@ -665,8 +659,9 @@ export const register: Register = on => {
       aTravaille = false
       await update($, main, m => ({ ...m, isWorking: true }))
       await publier($)
-    } else if (await revenir($, e.agentId)) {
-      await publier($)
+    } else {
+      await signe($, e.agentId)
+      if (await revenir($, e.agentId)) await publier($)
     }
 
     return next(e)
@@ -676,7 +671,7 @@ export const register: Register = on => {
     const r = await next(e)
     if (e.agentId === undefined) {
       // Le tour fini efface ce qu'il faisait, pas sa fiche (modèle, effort, contexte, cache).
-      await update($, main, ({ modele, effort, reponse, contexte, req, cout, out }) => ({ isWorking: false, modele, effort, reponse, contexte, req, cout, out, permission: false }))
+      await update($, main, ({ modele, effort, reponse, contexte, req, cout, out, jetons, jetonsAgents, parModele }) => ({ isWorking: false, modele, effort, reponse, contexte, req, cout, out, jetons, jetonsAgents, parModele, permission: false }))
       // Filet : ce qui a été fait à la main dans VS Code se voit au tour suivant.
       await relever($)
     } else {
@@ -713,6 +708,19 @@ export const register: Register = on => {
 
       return r
     }
+    // L'outil d'un agent compte comme « en cours » jusqu'à son retour.
+    const agentId = e.agentId
+    const suivre: typeof next =
+      agentId === undefined
+        ? next
+        : async ev => {
+            await signe($, agentId, 1)
+            try {
+              return await next(ev)
+            } finally {
+              await signe($, agentId, -1)
+            }
+          }
     if (isPrincipal) {
       await update($, main, m => ({ ...m, activity: texte, glyph }))
     } else if ((await revenir($, e.agentId)) || (await read($, agents)).some(a => a.id === e.agentId)) {
@@ -728,7 +736,7 @@ export const register: Register = on => {
       await update($, agents, liste =>
         liste.map(a => (a.id === e.agentId ? { ...a, controles: (a.controles ?? 0) + 1 } : a)),
       )
-      const r = await next(e)
+      const r = await suivre(e)
       // Chaque passage garde son verdict : la page fait un aller-retour par passage.
       const verdict = r.isError ? 'ecarts' : 'ok'
       await update($, agents, liste =>
@@ -747,7 +755,7 @@ export const register: Register = on => {
 
       return journaliser(r)
     }
-    if (!isPrincipal || e.tool !== 'Agent') return journaliser(await next(e))
+    if (!isPrincipal || e.tool !== 'Agent') return journaliser(await suivre(e))
 
     // Le gestionnaire attend (et fume) pendant qu'un agent qu'il a lancé travaille.
     await update($, main, m => ({ ...m, attente: (m.attente ?? 0) + 1 }))

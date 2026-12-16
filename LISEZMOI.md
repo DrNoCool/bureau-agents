@@ -30,16 +30,18 @@ Le bureau se déguise tout seul pour les fêtes, selon le mois :
 
 4. Redémarrer VS Code, puis taper `/bureau`.
 
+Le bureau est un petit programme à part (`outils/bureau.py`). Le mod le démarre tout seul, et il reste ouvert après la fermeture de Claude Code. Pour le démarrer sans Claude Code : `outils/bureau.cmd`. Pour l'arrêter : `python outils/bureau.py --arreter`.
+
 Le script sauvegarde d'abord `~/.claude/settings.json`, puis y ajoute le branchement du mod, sans toucher aux autres réglages. Il se relance sans danger.
 
 ## Ce qu'il y a dedans
 
 | Dossier | Ce que c'est |
 |---|---|
-| `mod/` | Le mod : il écoute la session et écrit ce que la page affiche |
+| `mod/` | Le mod : il écoute la session et dépose ce que la page affiche |
 | `vue/` | La page : la ville, les bureaux, le panneau de droite |
 | `personnages/`, `decor/`, `themes/` | Les dessins, dont un thème par fête du calendrier |
-| `outils/` | Les scripts de dessin, la conversion des images (`construire.py`), une fausse session (`demo.py`) et l'anti-veille (`rester_eveille.ps1`), que le mod lance quand Claude travaille |
+| `outils/` | Les scripts de dessin, la conversion des images (`construire.py`), une fausse session (`demo.py`) et l'anti-veille (`rester_eveille.ps1`), que le bureau lance quand une session travaille |
 | `captures/` | Les captures de cette page |
 | `bureau.json` | Le plan : les bureaux, les personnages par type d'agent, les thèmes |
 

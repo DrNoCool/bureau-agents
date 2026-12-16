@@ -8,8 +8,11 @@ Teams passe « Absent » comme d'habitude.
 Usage :
     .\rester_eveille.ps1              # jusqu'à Ctrl+C ou fermeture de la fenêtre
     .\rester_eveille.ps1 -Minutes 90  # s'arrête tout seul après 90 minutes
+
+-Surveille <PID> : s'arrête quand ce processus disparaît. Le bureau s'en sert
+pour qu'une panne de sa part ne laisse pas la veille bloquée pour toujours.
 #>
-param([int]$Minutes = 0)
+param([int]$Minutes = 0, [int]$Surveille = 0)
 
 Add-Type -Namespace Win32 -Name Power -MemberDefinition @'
 [DllImport("kernel32.dll")]
@@ -33,7 +36,7 @@ $debut = Get-Date
 
 # Le témoin pour le bureau des agents : la page affiche « Anti-veille : actif »
 # tant que ce fichier est rafraîchi. Fenêtre fermée d'un clic, ou script
-# arrêté par le mod du bureau (qui le lance quand Claude travaille), il cesse
+# arrêté par outils/bureau.py (qui le lance quand une session travaille), il cesse
 # de l'être et la page conclut d'elle-même que le script s'est arrêté.
 $temoin = Join-Path $PSScriptRoot '..\vue\eveil.js'
 function Ecrire-Temoin([bool]$isActif) {
@@ -44,18 +47,9 @@ function Ecrire-Temoin([bool]$isActif) {
     [IO.File]::WriteAllText($temoin, $js)
 }
 
-# Le ménage du bureau des agents : chaque session y laisse son fichier dans
-# vue/sessions/, réécrit toutes les 10 s tant qu'elle vit. Intact depuis une
-# heure, c'est celui d'une session fermée ou plantée. demo.js reste.
-$sessions = Join-Path $PSScriptRoot '..\vue\sessions'
-if (Test-Path $sessions) {
-    Get-ChildItem $sessions -Filter *.js |
-        Where-Object { $_.Name -ne 'demo.js' -and $_.LastWriteTime -lt (Get-Date).AddHours(-1) } |
-        Remove-Item -ErrorAction SilentlyContinue
-}
-
 try {
     while (-not $fin -or (Get-Date) -lt $fin) {
+        if ($Surveille -and -not (Get-Process -Id $Surveille -ErrorAction SilentlyContinue)) { break }
         # Le titre se voit dans la barre des tâches : c'est le témoin que le script tourne encore.
         $actif = "ACTIF depuis $([int]((Get-Date) - $debut).TotalMinutes) min"
         $Host.UI.RawUI.WindowTitle = "Veille bloquée - $actif"

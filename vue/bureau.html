@@ -19,6 +19,7 @@
   .etiquette.maison { cursor: pointer; }
   .etiquette.active { outline: 2px solid #f6d365; }
   .etiquette.notebook { font-size: 11px; padding: 0 6px; }
+  .etiquette.plaque { transform: translate(-50%, -50%); padding: 0; border-radius: 0; background: none; color: #000; line-height: 1; }
   /* La pancarte agrandie : son dessin en gros pixels, la légende écrite par-dessus.
      Elle grossit depuis sa place et y retourne (transform, posé par le code). */
   #feuille { position: absolute; z-index: 2; cursor: pointer; transition: transform .25s ease-out; }
@@ -34,6 +35,14 @@
   #infos h2.avec-entetes { border-bottom: none; margin-bottom: 0; }
   #infos .agent { margin-bottom: 6px; }
   #infos .detail { padding-left: 12px; opacity: .8; }
+  /* L'explication d'une section : un paragraphe par idée. */
+  #infos .aide { margin-top: 6px; }
+  #infos h2 button { float: right; font: inherit; font-size: 11px; text-transform: none; letter-spacing: 0; color: var(--texte);
+    background: var(--bouton); border: 1px solid var(--filet); border-radius: 4px; padding: 0 8px; cursor: pointer; }
+  /* La ligne de détail d'un acteur (ses jetons), plus pâle et plus petite que sa ligne principale. */
+  .tableau .cellule.jetons { font-size: .88em; opacity: .7; }
+  /* Le détail des jetons d'un assistant, sous ses jauges, sur toute la largeur. */
+  #limites .detail-utilisation { grid-column: 1 / -1; min-width: 0; }
   #retour { font: inherit; font-size: 16px;
     color: var(--texte); background: var(--bouton); border: 2px solid #f6d365;
     border-radius: 6px; padding: 6px 14px; cursor: pointer; }
@@ -102,12 +111,18 @@
   .effort { display: inline-flex; gap: 2px; }
   .effort i { width: 5px; height: 10px; background: var(--filet); }
   .effort i.plein { background: #f6d365; }
-  /* L'utilisation : 5h, 7j, le coût de la session et l'anti-veille, en quatre colonnes. */
-  #limites { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  /* L'utilisation, en quatre colonnes égales : 5h, 7j, le coût, puis l'anti-veille.
+     Une rangée par assistant ; l'anti-veille, qui vaut pour tous, les longe toutes. */
+  #limites { display: grid; grid-template-columns: 3fr 1fr; }
+  #limites .rangs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); min-width: 0; }
   /* Une colonne ne déborde jamais sur sa voisine : un texte trop long finit par « … ». */
-  #limites > * { padding: 0 10px; overflow: hidden; text-overflow: ellipsis; }
-  #limites > :first-child { padding-left: 0; }
-  #limites > * + * { border-left: 1px solid var(--filet); }
+  #limites .rangs > * { padding: 0 10px; overflow: hidden; text-overflow: ellipsis; }
+  #limites .rangs > .debut { padding-left: 0; }
+  #limites .rangs > :not(.debut):not(.assistant) { border-left: 1px solid var(--filet); }
+  /* Le nom de l'assistant, sur toute la largeur, comme le titre d'un agent. */
+  #limites .rangs > .assistant { grid-column: 1 / -1; padding-left: 0; color: #f6d365; }
+  #limites .rangs > .assistant:not(:first-child) { margin-top: 6px; }
+  #limites .cafe { display: flex; align-items: center; min-width: 0; overflow: hidden; padding: 0 10px; border-left: 1px solid var(--filet); }
 </style>
 </head>
 <body>
@@ -116,7 +131,7 @@
 <div id="infos">
   <div id="barre"><button id="retour" hidden title="Retour à la ville (Échap, ou clic sur la porte)">← Ville</button><span id="titre">Ville</span><button id="onglet" hidden title="Bascule entre le dessin du bureau et la liste d'étapes">Étapes</button></div>
   <h2>Utilisation</h2>
-  <div id="limites" class="attente">En attente de Claude Code…</div>
+  <div id="limites" class="attente">En attente d'une session…</div>
   <div id="liste"></div>
 </div>
 <script>
@@ -125,8 +140,8 @@
 // sur une maison montre son bureau ; « ← Ville », Échap ou la porte en ressort.
 // Fichiers voisins, rechargés en boucle :
 //  - donnees.js         : le plan et les images (écrit par outils/construire.py) ;
-//  - registre.js        : les sessions ouvertes (écrit par le mod) ;
-//  - sessions/<id>.js   : les agents présents d'une session (écrit par son mod).
+//  - registre.js        : les sessions ouvertes (écrit par outils/bureau.py) ;
+//  - sessions/<id>.js   : les agents présents d'une session (écrit par son assistant).
 //
 // Dans un bureau, Claude est le gestionnaire ; chaque subagent est un employé.
 // Un bureau, c'est un notebook. La journée d'un employé, phase par phase :
@@ -198,11 +213,11 @@ const poses = new Map()
 let dispositionAffichee = ''
 
 // Une page locale ne peut pas lire un .json, mais elle peut charger un script.
-function charger(fichier, suite) {
+function charger(fichier, suite, siEchec) {
   const s = document.createElement('script')
   s.src = `${fichier}?t=${Date.now()}`
   s.onload = () => { s.remove(); suite() }
-  s.onerror = () => s.remove()
+  s.onerror = () => { s.remove(); siEchec?.() }
   document.head.appendChild(s)
 }
 
@@ -269,7 +284,12 @@ function lireRegistre() {
 
 function relireSessions() {
   const ids = new Set([...Object.keys(registre), ...sessions.keys()])
-  for (const id of ids) charger(`sessions/${encodeURIComponent(id)}.js`, () => appliquer(id))
+  // Même sans réponse du serveur : le dernier battement connu vieillit, et une
+  // maison ne reste pas figée dans une page coupée de ses fichiers.
+  for (const id of ids) {
+    const voir = () => appliquer(id)
+    charger(`sessions/${encodeURIComponent(id)}.js`, voir, voir)
+  }
 }
 
 // Toutes les phases où l'employé est encore au travail : à son bureau, ou
@@ -571,7 +591,7 @@ function disposer(largeur, hauteur) {
 window.addEventListener('resize', () => { dispositionAffichee = ''; fermerPancarte(true) })
 
 // Les étiquettes en texte net, posées par-dessus le canvas : noms des dépôts
-// dans la ville, noms des notebooks dans un bureau.
+// dans la ville, noms des notebooks et de l'assistant dans un bureau.
 function etiqueter(items) {
   const cle = items.map(i => `${i.classe}:${i.texte ?? i.glyphe}:${i.x}:${i.y}`).join('|') + `@${facteur}`
   if (plateau.dataset.etiquettes === cle) return
@@ -1016,7 +1036,17 @@ function dessinerBureau(s, t) {
   if (claude.permission) ajouter(1e6, () => bulle('✋', sg.x, sg.y, AMBRE))
   else if (bulleG) ajouter(1e6, () => bulle(bulleG, sg.x, sg.y))
 
-  const etiquettes = []
+  // Le nom de l'assistant, centré dans la plaque dorée du bureau du gestionnaire
+  // (10 × 2 pixels). À cette taille, « Copilot » tient dans sa largeur. Une
+  // session sans ce champ est à Claude.
+  const assistant = s.etat.assistant ?? 'claude'
+  const etiquettes = [{
+    classe: 'plaque',
+    texte: `${assistant[0].toUpperCase()}${assistant.slice(1)}`,
+    x: g.x * T + 24,
+    y: (g.y + 1) * T - 4,
+    taille: 2.2,
+  }]
   dessinerPancarte()
   // Les photocopieuses : chacune imprime pendant le contrôle de son employé,
   // puis montre le verdict.
@@ -1197,7 +1227,8 @@ function rendreLignes(d, lignes) {
         else {
           s = document.createElement('span')
           if (x?.titre) s.classList.add('titre')
-          s.textContent = x?.titre ?? x ?? ''
+          if (x?.detail !== undefined) s.classList.add('jetons')
+          s.textContent = x?.titre ?? x?.detail ?? x ?? ''
         }
         s.classList.add('cellule')
         if (i === 0) s.classList.add('premiere')
@@ -1248,14 +1279,72 @@ function jauge(nom, couleur, valeur) {
   return d
 }
 
+const nomAssistant = assistant => `${assistant[0].toUpperCase()}${assistant.slice(1)}`
+
+// Le temps restant, au même format que le mod (tempsRestant de register.tsx) :
+// « 1j12h », « 23h », « 1h15m », « 56m ».
+function tempsRestant(min) {
+  const [j, h, m] = [Math.floor(min / 1440), Math.floor((min % 1440) / 60), min % 60]
+  if (j) return h ? `${j}j${h}h` : `${j}j`
+  if (h >= 10 || (h && !m)) return `${h}h`
+  return h ? `${h}h${m}m` : `${m}m`
+}
+
+// Les fenêtres de Codex, écrites comme celles de Claude (« 5h 80 % 1h15m /75 ») :
+// elles passent ensuite par le même chemin. Une fenêtre déjà repartie depuis la
+// dernière mesure n'a plus de chiffre fiable : « 5h ? ».
+function limitesCodex(c) {
+  return [['primary', '5h'], ['secondary', '7j']].map(([cle, nom]) => {
+    const f = c.fenetres[cle]
+    if (!f) return `${nom} ?`
+    const base = `${nom} ${Math.round(f.used_percent)} %`
+    if (!f.resets_at) return base
+    const min = Math.round((f.resets_at * 1000 - Date.now()) / 60000)
+    if (min < 0) return `${nom} ?`
+    const passe = f.window_minutes ? ` /${Math.max(0, Math.round((1 - min / f.window_minutes) * 100))}` : ''
+    return `${base} ${tempsRestant(min)}${passe}`
+  })
+}
+
+// L'utilisation d'un assistant : ses jauges (la mesure la plus fraîche de ses
+// sessions, puisque les limites sont celles du compte) et, pour Codex, la date de
+// cette mesure. Une session qui n'a encore rien mesuré n'écrase pas les autres.
+function utilisation(assistant, siens) {
+  if (assistant === 'codex') {
+    const c = siens.filter(e => e.codexLimites)
+      .sort((a, b) => Date.parse(b.codexLimites.date) - Date.parse(a.codexLimites.date))[0]?.codexLimites
+    return { jauges: c ? limitesCodex(c) : ['5h ?', '7j ?'], date: c?.date }
+  }
+  const recent = siens.filter(e => e.mesure).sort((a, b) => b.mesure - a.mesure)[0]
+    ?? siens.sort((a, b) => b.battement - a.battement)[0]
+  return { jauges: (recent?.limites ?? '5h ?  ·  7j ?').split(/\s+·\s+/) }
+}
+
+// Une cellule d'utilisation. « 5h 80 % 1h15m /40 » devient une jauge ; le reste
+// s'écrit tel quel. Le « /40 » (la part de temps passé) ne s'affiche pas : il
+// choisit la couleur.
+function celluleLimite(texte) {
+  const m = texte.match(/^(\S+) (\d+) %(?: ([^\s/]+))?(?: \/(\d+))?$/)
+  if (m) {
+    const passe = m[4] === undefined ? undefined : Number(m[4])
+    return jauge(m[1], couleurLimite(Number(m[2]), passe), `${m[2]}%${m[3] ? `${SEP}${m[3]}` : ''}`)  // « 5h · 92% · 56m »
+  }
+  // Avant la première mesure, « 5h ? » : le même séparateur, sans couleur.
+  const inconnu = texte.match(/^(\S+) \?$/)
+  if (inconnu) return jauge(inconnu[1], '', '?')
+  const d = document.createElement('div')
+  d.textContent = texte
+  return d
+}
+
 // Le contexte du gestionnaire, le temps qui reste à son cache, son modèle et
 // son effort. Le cache garde le contexte une durée fixe (« cacheMinutes » dans
 // bureau.json) après la dernière réponse ; passé ce délai, la requête suivante
 // relit tout le contexte au prix fort.
-function carteGestionnaire(c, activite) {
+function carteGestionnaire(c, activite, assistant = 'claude') {
   const ctx = c.contexte
   const valeur = ctx?.tokens !== undefined ? `${enK(ctx.tokens)}/${enK(ctx.window)}` : `${ctx?.percent}%`
-  const reste = c.reponse ? (plan.cacheMinutes ?? 60) * 60000 - (Date.now() - c.reponse) : null
+  const reste = assistant === 'codex' ? null : c.reponse ? (plan.cacheMinutes ?? 60) * 60000 - (Date.now() - c.reponse) : null
   return {
     attend: c.permission,
     titre: `${c.permission ? '✋ ' : ''}gestionnaire`,
@@ -1263,14 +1352,15 @@ function carteGestionnaire(c, activite) {
       nomModele(c.modele) ?? '?',
       c.effort ? { effort: c.effort } : '?',
       ctx?.percent !== undefined ? { jauge: ['', couleurContexte(ctx.percent), valeur] } : '?',
-      enK(c.out ?? 0),
-      reste === null ? '?' : c.isWorking && !(c.attente > 0) ? '↻' : reste <= 0 ? '✗' : duree(reste),
-    ]],
+      assistant === 'codex' && c.cache ? `${c.cache.percent} % relu` : reste === null ? '?' : c.isWorking && !(c.attente > 0) ? '↻' : reste <= 0 ? '✗' : duree(reste),
+      // Codex n'a qu'un acteur : son coût est celui que le pont a calculé.
+      assistant === 'codex' && c.cout !== undefined ? `≈ ${dollars(c.cout)}` : celluleCout(c.jetons, c.modele, 'gestionnaire', c.cout),
+    ], ...rangsDetail(c.jetons, c.modele, 'gestionnaire')],
     fait: c.permission ? 'attend ta permission' : activite,
   }
 }
 
-function carteAgent(a) {
+function carteAgent(a, session) {
   return {
     attend: a.permission,
     // Le nom affiché du type (« noms » de bureau.json), sinon le type.
@@ -1279,11 +1369,11 @@ function carteAgent(a) {
       nomModele(a.modele) ?? '?',
       a.effort ? { effort: a.effort } : '?',
       a.ctx !== undefined ? enK(a.ctx) : '?',
-      enK(a.out ?? 0),
       // La colonne du cache, que seul le gestionnaire connaît ; la durée d'un
       // agent ouvre sa ligne d'activité.
       '',
-    ]],
+      celluleCout(a.jetons, a.modele, 'agent', session),
+    ], ...rangsDetail(a.jetons, a.modele, 'agent')],
     fait: a.permission ? "attend ta permission"
       : [duree(Date.now() - a.enteredAt), a.notebook, a.activity ?? 'arrive'].filter(Boolean).join(' · '),
   }
@@ -1366,15 +1456,116 @@ function blocsEtapes(et) {
   return blocs
 }
 
+// ---------------------------------------------------------------- les jetons
+// Quatre sortes de jetons, additionnées sur toutes les requêtes d'un acteur :
+// l'entrée lue au plein prix, l'entrée relue du cache, l'entrée mise en cache,
+// et la sortie.
+const SORTES = [['neuf', 'neufs'], ['relu', 'relus'], ['ecrit', 'écrits'], ['sortie', 'sortie']]
+function sommeJetons(...js) {
+  const somme = Object.fromEntries(SORTES.map(([k]) => [k, js.reduce((n, j) => n + (j?.[k] ?? 0), 0)]))
+  // La part écrite au cache d'une heure, si chaque compte la donne.
+  const comptes = js.filter(Boolean)
+  if (comptes.length && comptes.every(j => j.ecrit1h !== undefined)) somme.ecrit1h = comptes.reduce((n, j) => n + j.ecrit1h, 0)
+  return somme
+}
+// Les jetons de tous les acteurs d'une session, par modèle. Une fiche qui ne
+// les donne pas (Codex, ou un mod plus ancien) : tout sous son modèle courant.
+function parModeleDe(etat) {
+  const c = etat.claude
+  if (c.parModele) return c.parModele
+  return c.modele && (c.jetons || c.jetonsAgents) ? { [c.modele]: sommeJetons(c.jetons, c.jetonsAgents) } : {}
+}
+const dollars = n => `${n.toLocaleString('fr-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $`
+let aideJetons = false
+
+// La base commune : le coût au prix de l'API. Le tarif d'un modèle vient de
+// « tarifs » dans bureau.json (dollars US par million de jetons), sous la clé
+// contenue dans son nom (« sonnet-5-5 » pour claude-sonnet-5-5) : la version
+// en fait partie, car le tarif change d'une version à l'autre. Écrire au cache
+// coûte 2 fois l'entrée pour le gestionnaire (cache d'une heure), 1,25 fois
+// pour un agent (cache de cinq minutes).
+const ECRITURE = { gestionnaire: 2, agent: 1.25 }
+// Les tarifs rechargés d'Anthropic (vue/tarifs.js, écrit par outils/tarifs.py)
+// passent devant ceux de bureau.json, qui ne servent que tant que ce fichier
+// manque. Entre deux clés contenues dans le nom, la plus longue : « opus-5-5 »
+// avant « opus-5 ».
+function tarifDe(modele) {
+  const tarifs = { ...plan.tarifs, ...window.BUREAU_TARIFS?.tarifs }
+  const cle = Object.keys(tarifs).filter(k => (modele ?? '').includes(k)).sort((a, b) => b.length - a.length)[0]
+  return cle ? tarifs[cle] : null
+}
+// Le prix de chaque sorte de jeton pour un acteur, en dollars par million.
+// Sans tarif pour son modèle, des poids : l'entrée neuve vaut 1, la relecture
+// 0,1, la sortie 5 ; le total se lit alors en jetons d'entrée neufs (« éq. »).
+function prixDe(modele, role, j) {
+  const t = tarifDe(modele)
+  if (!t) return { isTarif: false, neuf: 1, relu: 0.1, ecrit: ECRITURE[role], sortie: 5 }
+  // L'écriture au cache a deux tarifs : cache d'une heure, ou de cinq minutes.
+  const uneHeure = t.ecrit1h ?? t.entree * ECRITURE.gestionnaire
+  const cinqMinutes = t.ecrit5m ?? t.entree * ECRITURE.agent
+  // Le compte dit combien de jetons à chaque tarif : leur prix moyen. Sinon,
+  // le tarif d'usage du rôle (une heure pour le gestionnaire).
+  const ecrit = j?.ecrit1h !== undefined && j.ecrit > 0
+    ? (j.ecrit1h * uneHeure + (j.ecrit - j.ecrit1h) * cinqMinutes) / j.ecrit
+    : role === 'agent' ? cinqMinutes : uneHeure
+  return { isTarif: true, neuf: t.entree, relu: t.relu, ecrit, sortie: t.sortie }
+}
+const nombre = n => n.toLocaleString('fr-CA', { maximumFractionDigits: 3 })
+const montant = (x, p) => p.isTarif ? dollars(x / 1e6) : `${enK(Math.round(x))} éq.`
+// Ce que pèse chaque sorte dans le coût d'un acteur : quantité × prix.
+const partsDe = (j, p) => SORTES.map(([k]) => j[k] * p[k])
+// La cellule « coût » d'un acteur : « ≈ 0,42 $ · 11 % », la somme de ses quatre
+// parts, puis sa part du coût de la session (celui de Claude Code, agents
+// compris). Sans coût de session, ou sans tarif, le montant seul.
+function celluleCout(j, modele, role, session) {
+  j = sommeJetons(j)
+  const p = prixDe(modele, role, j)
+  const total = partsDe(j, p).reduce((n, x) => n + x, 0)
+  const part = p.isTarif && session > 0 ? `${SEP}${Math.round(total / 1e6 * 100 / session)} %` : ''
+  return `${p.isTarif ? '≈ ' : ''}${montant(total, p)}${part}`
+}
+// Les deux lignes de détail, sous la ligne principale d'un acteur ou sous le
+// nom d'un modèle, dans les colonnes neufs, relus, écrits, sortie, part relue :
+//   « 900k @ 0,2 $ »   la quantité et son prix par million de jetons ;
+//   « 0,18 $ · 15 % »  ce que ça fait, et sa part du coût.
+// Cinquième colonne : la part de l'entrée relue du cache, puis le coût, somme
+// des quatre montants. Sans compte encore, les lignes s'affichent à zéro.
+function rangsDetail(j, modele, role) {
+  j = sommeJetons(j)
+  const p = prixDe(modele, role, j)
+  const parts = partsDe(j, p)
+  const total = parts.reduce((n, x) => n + x, 0)
+  const entree = j.neuf + j.relu + j.ecrit
+  const quantites = SORTES.map(([k]) => `${enK(j[k])} ${p.isTarif ? '@' : '×'} ${nombre(p[k])}${p.isTarif ? ' $' : ''}`)
+  const contributions = parts.map(x => `${montant(x, p)}${total ? `${SEP}${Math.round(x * 100 / total)} %` : ''}`)
+  return [[...quantites, entree ? `${Math.round(j.relu * 100 / entree)} %` : ''], [...contributions, `= ${montant(total, p)}`]]
+    .map(rang => rang.map(x => ({ detail: x })))
+}
+const ENTETES_JETONS = ['neufs', 'relus', 'écrits', 'sortie', 'part relue']
+
+// L'explication du détail, dépliée par le bouton de son titre.
+const aideJetonsLignes = () => [
+  'Le détail additionne tous les acteurs (gestionnaires et agents, partis ou non), par modèle : chaque modèle a son tarif.',
+  'Première ligne : les jetons de chaque sorte, avec leur prix. « 900k @ 0,2 $ » : 900 000 jetons à 0,20 $ le million.',
+  'Deuxième ligne : ce que chaque sorte a coûté, et sa part du coût. « 0,18 $ · 15 % ». À droite, « = 1,24 $ » : la somme des quatre.',
+  'Sous chaque agent, plus bas, les deux mêmes lignes, pour lui seul. Son coût est suivi de sa part du coût de la session : « ≈ 1,24 $ · 11 % ».',
+  'neufs : l\'entrée lue au plein prix. Chaque requête renvoie toute la conversation au modèle : l\'entrée se paie à chaque requête, pas une seule fois.',
+  'relus : l\'entrée déjà en cache, relue à rabais.',
+  'écrits : l\'entrée mise en cache pour la requête suivante. Deux tarifs : le cache d\'une heure (2 fois l\'entrée, celui du gestionnaire) et celui de cinq minutes (1,25 fois, celui des agents). Le prix affiché est la moyenne des deux, selon ce qui a été écrit à chacun.',
+  'sortie : ce que le modèle écrit, réflexion comprise. Cinq fois le prix de l\'entrée.',
+  'part relue : la part de l\'entrée relue du cache. Basse, le cache était expiré et l\'entrée a été repayée au plein prix.',
+  'Sans tarif pour un modèle : « × » au lieu de « @ », et des « éq. » au lieu de dollars. Ce sont ses jetons ramenés à des jetons d\'entrée neufs.',
+  'Coût total (en haut) : pour Claude, celui que Claude Code calcule, agents compris. Pour Codex, une estimation. Avec un abonnement, ce n\'est pas une facture.',
+  'Capacité (5h, 7j) : la formule exacte n\'est pas publiée. Elle suit à peu près le coût : la sortie et l\'entrée neuve pèsent lourd, la relecture pèse peu.',
+  `Tarifs : ceux de la page officielle d'Anthropic, allés chercher le ${window.BUREAU_TARIFS?.date ?? plan.tarifsVerifies ?? '?'} et rechargés chaque semaine.`,
+]
+
 // Le panneau de droite, en blocs : { titre } devient un intertitre, { texte, classe } une ligne.
 let texteAffiche = ''
 function ecrireInfos() {
   const liste = ordonnees()
-  // L'utilisation est celle du compte : la mesure la plus fraîche, peu importe
-  // la maison. Une session qui n'a encore rien mesuré ne l'écrase pas.
   const etats = liste.map(([, s]) => s.etat)
-  const recent = etats.filter(e => e.mesure).sort((a, b) => b.mesure - a.mesure)[0]
-    ?? etats.sort((a, b) => b.battement - a.battement)[0]
+  const assistantDe = e => e.assistant ?? 'claude'
   let titre = 'Ville'
   let bouton = null
   let etapes = null
@@ -1387,11 +1578,12 @@ function ecrireInfos() {
   }
   if (vue === null) {
     blocs.push({ titre: 'Maisons' })
-    if (!liste.length) blocs.push({ texte: 'Aucune session Claude Code ouverte.' })
+    if (!liste.length) blocs.push({ texte: 'Aucune session ouverte.' })
     for (const [, s] of liste) {
       const n = enCours(s.etat).length
       const c = s.etat.claude
-      const claude = c.attente > 0 ? 'Claude attend ses agents' : c.isWorking ? 'Claude travaille' : 'Claude au repos'
+      const nom = nomAssistant(assistantDe(s.etat))
+      const claude = c.attente > 0 ? `${nom} attend ses agents` : c.isWorking ? `${nom} travaille` : `${nom} au repos`
       blocs.push({ texte: s.projet, classe: 'agent' })
       blocs.push({ texte: `${claude}${n ? ` · ${n} agent${n > 1 ? 's' : ''}` : ''}${resumeDepot(s.etat.depot)}`, classe: 'detail' })
     }
@@ -1407,12 +1599,12 @@ function ecrireInfos() {
     // Un agent parti dont un relecteur travaille encore reste, en pâle.
     const tous = s.etat.agents
     const actifs = enCours(s.etat)
-    const lignes = [{ ...carteGestionnaire(c, gestionnaire), separateur: 'double' }]
+    const lignes = [{ ...carteGestionnaire(c, gestionnaire, s.etat.assistant), separateur: 'double' }]
     // Les agents qu'un agent a lancés, dans leur boîte (et ceux qu'ils lancent, dans la leur).
     const sous = (parent, profondeur) => {
       const enfants = []
       for (const e of actifs.filter(b => b.parent === parent.id)) {
-        enfants.push({ ...carteAgent(e), separateur: 'points' })
+        enfants.push({ ...carteAgent(e, c.cout), separateur: 'points' })
         const petits = profondeur < 3 ? sous(e, profondeur + 1) : []
         if (petits.length) enfants.push({ groupe: 'relecteurs', lignes: petits })
       }
@@ -1423,14 +1615,14 @@ function ecrireInfos() {
     for (const r of visibles.filter(a => !visibles.some(p => p.id === a.parent))) {
       const n = actifs.filter(b => b.parent === r.id).length
       const replie = replies.has(r.id)
-      const carte = carteAgent(r)
+      const carte = carteAgent(r, c.cout)
       if (n) carte.titre = `${replie ? '▸' : '▾'} ${carte.titre}${replie ? ` (${n})` : ''}`
       sousAgents.push({ ...carte, separateur: 'filet', classe: r.fini ? 'pale' : '', bascule: n ? r.id : null })
       if (n && !replie) sousAgents.push({ groupe: 'relecteurs', lignes: sous(r, 1) })
     }
     if (sousAgents.length) lignes.push({ groupe: 'agents', lignes: sousAgents })
     blocs.push({ titre: `Agents (${actifs.length + 1})`, classe: 'avec-entetes' },
-      { tableau: lignes, entetes: ['modèle', 'effort', 'contexte', 'sortie', 'cache'] })
+      { tableau: lignes, entetes: ['modèle', 'effort', 'contexte', 'cache', 'coût'] })
     // Le journal : la plus récente en haut, chacune avec son heure.
     const journal = s.etat.journal ?? []
     if (journal.length) {
@@ -1442,13 +1634,34 @@ function ecrireInfos() {
       }
     }
   }
-  // Une colonne par fenêtre d'utilisation (« 5h 80 % 1h15 », « 7j 11 % »), puis l'anti-veille.
-  // Ce que la session aurait coûté au prix de l'API (comme /cost), agents compris :
-  // celle qu'on visite, ou toutes les sessions ouvertes dans la ville.
-  const couts = (vue !== null ? [sessions.get(vue)?.etat] : etats).map(e => e?.claude?.cout).filter(x => x !== undefined)
-  const cout = couts.length ? `${couts.reduce((a, b) => a + b, 0).toLocaleString('fr-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $ US` : null
-  const limites = [...(recent?.limites ?? 'En attente de Claude Code…').split(/\s+·\s+/), ...(cout ? [cout] : []), antiVeille()]
-  const cle = JSON.stringify([titre, bouton, limites, blocs, etapes, [...replies]])
+  // Une rangée par assistant, dans les mêmes colonnes : ses fenêtres d'utilisation
+  // (« 5h 80 % 1h15m », « 7j 11 % ») et son coût. La ville montre tous les assistants
+  // présents ; un bureau, seulement celui de sa session. Les limites étant celles du
+  // compte, un bureau lit quand même la mesure la plus fraîche de son assistant.
+  const assistants = vue === null ? [...new Set(etats.map(assistantDe))].sort() : [assistantDe(sessions.get(vue).etat)]
+  const rangs = assistants.map(a => {
+    const siens = etats.filter(e => assistantDe(e) === a)
+    const { jauges, date } = utilisation(a, siens)
+    // Ce que la session aurait coûté au prix de l'API (comme /cost), agents compris :
+    // celle qu'on visite, ou toutes celles de cet assistant dans la ville.
+    const couts = (vue !== null ? [sessions.get(vue).etat] : siens).map(e => e.claude?.cout).filter(x => x !== undefined)
+    const partiel = (vue !== null ? [sessions.get(vue).etat] : siens).some(e => e.claude?.coutIncomplet)
+    const cout = couts.length ? `${a === 'codex' ? '≈ ' : ''}${couts.reduce((x, y) => x + y, 0).toLocaleString('fr-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $ US` : ''
+    const coutDetail = a === 'codex' ? `Estimation API au tarif standard, hors frais d’outils.${partiel ? ' Total partiel : tarif inconnu pour certains appels.' : ''}` : ''
+    // Deux colonnes de jauges même s'il en manque une : le coût garde sa place.
+    return { nom: nomAssistant(a), date, coutDetail, cellules: [...jauges, ...Array(Math.max(0, 2 - jauges.length)).fill(''), cout] }
+  })
+  // Le détail de l'utilisation : les jetons de tous les acteurs, par modèle,
+  // de la session visitée ou de toutes celles de la ville.
+  const parModele = {}
+  for (const e of vue !== null ? [sessions.get(vue).etat] : etats) {
+    for (const [m, j] of Object.entries(parModeleDe(e))) parModele[m] = sommeJetons(...[parModele[m], j].filter(Boolean))
+  }
+  const detail = Object.entries(parModele).sort(([a], [b]) => a.localeCompare(b))
+    .map(([m, j]) => ({ titre: nomModele(m), rangs: rangsDetail(j, m, 'gestionnaire') }))
+  const aide = aideJetons ? aideJetonsLignes() : []
+  const cafe = antiVeille()
+  const cle = JSON.stringify([titre, bouton, rangs, cafe, blocs, etapes, [...replies], detail, aide])
   if (cle === texteAffiche) return
   texteAffiche = cle
   document.getElementById('titre').textContent = titre
@@ -1465,23 +1678,63 @@ function ecrireInfos() {
     if (x.classe) e.className = x.classe
     return e
   }))
-  const div = document.getElementById('limites')
-  div.replaceChildren(...limites.map(texte => {
-    // « 5h 80 % 1h15m /40 » devient une jauge ; le reste s'écrit tel quel. Le
-    // « /40 » (la part de temps passé) ne s'affiche pas : il choisit la couleur.
-    const m = texte.match(/^(\S+) (\d+) %(?: ([^\s/]+))?(?: \/(\d+))?$/)
-    if (m) {
-      const passe = m[4] === undefined ? undefined : Number(m[4])
-      return jauge(m[1], couleurLimite(Number(m[2]), passe), `${m[2]}%${m[3] ? `${SEP}${m[3]}` : ''}`)  // « 5h · 92% · 56m »
+  const grille = document.createElement('div')
+  grille.className = 'rangs'
+  for (const r of rangs) {
+    // Le nom ne sert qu'à départager : seul, l'assistant se lit déjà dans la page.
+    if (rangs.length > 1) {
+      const nom = document.createElement('div')
+      nom.className = 'assistant'
+      nom.textContent = r.nom
+      grille.appendChild(nom)
     }
-    // Avant la première mesure, « 5h ? » : le même séparateur, sans couleur.
-    const inconnu = texte.match(/^(\S+) \?$/)
-    if (inconnu) return jauge(inconnu[1], '', '?')
-    const d = document.createElement('div')
-    d.textContent = texte
-    return d
-  }))
-  div.className = recent ? '' : 'attente'
+    r.cellules.forEach((texte, i) => {
+      const cellule = celluleLimite(texte)
+      if (i === 0) cellule.classList.add('debut')
+      // Codex : sa mesure peut dater du dernier passage de son journal.
+      if (r.date && Number.isFinite(Date.parse(r.date))) cellule.title = `Dernière mesure du compte : ${new Date(r.date).toLocaleString('fr-CA')}`
+      if (i === 2 && r.coutDetail) cellule.title = r.coutDetail
+      grille.appendChild(cellule)
+    })
+  }
+  if (!rangs.length) {
+    grille.textContent = "En attente d'une session…"
+    grille.classList.add('attente')
+  }
+  const finVeille = document.createElement('div')
+  finVeille.className = 'cafe'
+  finVeille.textContent = cafe
+  const div = document.getElementById('limites')
+  // La sous-section « Détail utilisation », sous les jauges, sur toute la largeur.
+  const sous = document.createElement('div')
+  sous.className = 'detail-utilisation'
+  if (rangs.length) {
+    const t = document.createElement('h2')
+    t.textContent = 'Détail utilisation'
+    t.className = 'avec-entetes'
+    const b = document.createElement('button')
+    b.textContent = aideJetons ? '× fermer' : '? comment ça se calcule'
+    b.addEventListener('click', () => {
+      aideJetons = !aideJetons
+      texteAffiche = ''
+    })
+    t.appendChild(b)
+    sous.append(t, tableau(detail, ENTETES_JETONS))
+    if (!detail.length) {
+      const rien = document.createElement('div')
+      rien.className = 'detail'
+      rien.textContent = 'Aucune requête comptée pour l\'instant.'
+      sous.appendChild(rien)
+    }
+    for (const ligne of aide) {
+      const e = document.createElement('div')
+      e.className = 'detail aide'
+      e.textContent = ligne
+      sous.appendChild(e)
+    }
+  }
+  div.replaceChildren(grille, finVeille, sous)
+  div.className = ''
   document.getElementById('liste').replaceChildren(...blocs.map(b => {
     if (b.jauge) return jauge(...b.jauge)
     if (b.tableau) return tableau(b.tableau, b.entetes)
@@ -1518,6 +1771,11 @@ setInterval(() => charger('donnees.js', preparer), 3000)
 charger('registre.js', lireRegistre)
 setInterval(() => charger('registre.js', lireRegistre), 1000)
 charger('eveil.js', () => {})
+// Les tarifs changent rarement : relus une fois l'heure. texteAffiche vidé, le
+// panneau se réécrit avec les nouveaux coûts.
+const lireTarifs = () => charger('tarifs.js', () => { texteAffiche = '' })
+lireTarifs()
+setInterval(lireTarifs, 3600000)
 setInterval(() => charger('eveil.js', () => {}), 5000)
 setInterval(relireSessions, 500)
 requestAnimationFrame(dessiner)

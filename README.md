@@ -32,6 +32,8 @@ The office dresses up for the holidays, on its own, according to the month:
 
 4. Restart VS Code, then type `/bureau`.
 
+The office is a small separate program (`outils/bureau.py`). The mod starts it on its own, and it keeps running after Claude Code closes. To start it without Claude Code: `outils/bureau.cmd`. To stop it: `python outils/bureau.py --arreter`.
+
 The script first backs up `~/.claude/settings.json`, then adds the mod to it without touching your other settings. It is safe to run again.
 
 ## What's inside
@@ -41,7 +43,7 @@ The script first backs up `~/.claude/settings.json`, then adds the mod to it wit
 | `mod/` | The mod: it listens to the session and writes what the page shows |
 | `vue/` | The page: the town, the offices, the side panel |
 | `personnages/`, `decor/`, `themes/` | The drawings, including a theme for each holiday of the year |
-| `outils/` | Drawing scripts, image conversion (`construire.py`), a fake session (`demo.py`) and a keep-awake script (`rester_eveille.ps1`) that the mod runs while Claude is working |
+| `outils/` | Drawing scripts, image conversion (`construire.py`), a fake session (`demo.py`) and a keep-awake script (`rester_eveille.ps1`) that the office runs while a session is working |
 | `captures/` | The screenshots on this page |
 | `bureau.json` | The floor plan: desks, characters per agent type, themes |
 

@@ -24,6 +24,7 @@ export type Agent = {
   req?: number
   ctx?: number
   out?: number
+  jetons?: Jetons
   // Une demande de permission l'attend : vrai jusqu'à la fin de l'outil demandé.
   permission?: boolean
 }
@@ -46,9 +47,20 @@ export type Main = {
   cout?: number
   // Les jetons qu'il a écrits en tout, comme « out » d'un agent.
   out?: number
+  // Ses propres jetons, et ceux de tous ses agents, partis ou non.
+  jetons?: Jetons
+  jetonsAgents?: Jetons
+  // Les jetons de tous les acteurs de la session, par modèle.
+  parModele?: Record<string, Jetons>
   // Une demande de permission l'attend : vrai jusqu'à la fin de l'outil demandé.
   permission?: boolean
 }
+
+// Les jetons d'un acteur, additionnés sur toutes ses requêtes. neuf : l'entrée
+// lue au plein prix ; relu : l'entrée relue du cache ; ecrit : l'entrée mise en
+// cache ; ecrit1h : la part de « ecrit » mise dans le cache d'une heure, plus
+// chère que celle du cache de cinq minutes ; sortie : ce qu'il a écrit.
+export type Jetons = { neuf: number; relu: number; ecrit: number; ecrit1h?: number; sortie: number }
 
 // Une ligne du journal : quand, et ce qui s'est passé.
 export type Ligne = { t: number; texte: string }

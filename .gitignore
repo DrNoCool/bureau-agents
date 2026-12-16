@@ -9,6 +9,10 @@ vue/sessions/*
 !vue/sessions/.gitkeep
 vue/registre.js
 vue/eveil.js
+vue/tarifs.js
+
+# Les permissions de Claude Code propres à ce poste
+.claude/settings.local.json
 
 __pycache__/
 desktop.ini
