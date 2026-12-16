@@ -113,11 +113,13 @@ def lire_fiche(chemin: Path) -> dict | None:
 
 
 def travaille(etat: dict) -> bool:
+    """Un rédacteur en attente (enAttente) est assis, mais il ne travaille pas :
+    il ne retient pas la veille."""
     gestionnaire = etat.get("claude") or {}
     return (
         bool(gestionnaire.get("isWorking"))
         or (gestionnaire.get("attente") or 0) > 0
-        or any(not agent.get("fini") for agent in etat.get("agents") or [])
+        or any(not agent.get("fini") and not agent.get("enAttente") for agent in etat.get("agents") or [])
     )
 
 

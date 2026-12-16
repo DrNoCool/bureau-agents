@@ -48,6 +48,17 @@ FICHES = {"redacteur": ("claude-sonnet-5-5", "high"), "relecteur": ("claude-opus
 # Le premier rédacteur demande une permission (la main levée, la notification)
 # entre ces deux secondes du tour.
 PERMISSION = (8, 13)
+# Un billet de la nouvelle façon : le gestionnaire lance le rédacteur, puis
+# lui-même le relecteur (qui n'a donc pas de parent). Le rédacteur rend son
+# travail et attend, assis à son bureau ; le relecteur du billet vient s'y tenir
+# debout, en visiteur, et finit avec des remarques ; le rédacteur est relancé,
+# corrige, attend encore ; le gestionnaire ferme le billet et le rédacteur part
+# porter son travail. Les secondes du tour :
+BILLET = "1605"
+NOTEBOOK_BILLET = "NBK_InventaireDesTuques"
+REDACTION = [(6, 16), (30, 38)]  # au travail ; entre les deux et après : en attente
+RELECTURE = (18, 28)
+FERMETURE = 49  # le gestionnaire modifie le fichier du billet
 
 
 def ecrire_registre(isPresente: bool) -> None:
@@ -63,6 +74,42 @@ def ecrire_registre(isPresente: bool) -> None:
     if isPresente:
         registre[ID] = {"projet": "Démo", "battement": int(time.time() * 1000)}
     chemin.write_text(f"window.BUREAU_REGISTRE = {json.dumps(registre, ensure_ascii=False)};\n", encoding="utf-8")
+
+
+def billet(seconde: float, debut: float, journal: list) -> list:
+    """Le rédacteur et le relecteur du billet 1605, comme le mod les écrirait."""
+    agents = []
+    ms = lambda s: int((debut + s) * 1000)
+    debut_r, fin_r = RELECTURE
+    for t, texte in [*[(a, f"→ redacteur · {BILLET} · rédaction") for a, _ in REDACTION],
+                     *[(b, "✓ redacteur fini") for _, b in REDACTION],
+                     (debut_r, f"→ relecteur-fond · {BILLET} · relecture fond"),
+                     (fin_r, "✓ relecteur-fond fini · remarques"),
+                     (FERMETURE, f"▣ billet {BILLET} fermé")]:
+        if seconde >= t:
+            journal.append({"t": ms(t), "texte": texte})
+    arrivee = REDACTION[0][0]
+    if arrivee <= seconde < FERMETURE + 10:
+        travaille = next(((a, b) for a, b in REDACTION if a <= seconde < b), None)
+        ecoule = min(seconde, FERMETURE) - arrivee
+        outil, glyph = [("Read", "?"), ("Edit", "$"), ("Bash", ">")][int(ecoule // 4) % 3]
+        agents.append({"id": "demo-billet-redacteur", "type": "redacteur", "description": f"{BILLET} · rédaction",
+                       "billet": BILLET, "desk": -1, "enteredAt": ms(arrivee), "personnage": "employe",
+                       "notebook": NOTEBOOK_BILLET, "modele": "claude-sonnet-5-5", "effort": "high",
+                       "req": int(ecoule // 3) + 1, "ctx": int(20000 + ecoule * 1200), "out": int(ecoule * 100),
+                       "activity": f"{outil} {NOTEBOOK_BILLET}" if travaille else None,
+                       "glyph": glyph if travaille else None,
+                       "enAttente": travaille is None and seconde < FERMETURE,
+                       "fini": seconde >= FERMETURE, "conclusion": "ok" if seconde >= FERMETURE else None})
+    if debut_r <= seconde < fin_r + 10:
+        ecoule = min(seconde, fin_r) - debut_r
+        agents.append({"id": "demo-billet-relecteur", "type": "relecteur-fond", "description": f"{BILLET} · relecture fond",
+                       "billet": BILLET, "desk": -1, "enteredAt": ms(debut_r), "personnage": "auditeur",
+                       "notebook": NOTEBOOK_BILLET, "modele": "claude-opus-5-5", "effort": "medium",
+                       "req": int(ecoule // 3) + 1, "ctx": int(30000 + ecoule * 900), "out": int(ecoule * 80),
+                       "activity": f"Read {NOTEBOOK_BILLET}", "glyph": "?",
+                       "fini": seconde >= fin_r, "conclusion": "remarques" if seconde >= fin_r else None})
+    return agents
 
 
 def ecrire_session(seconde: float, isFermee: bool = False) -> None:
@@ -97,12 +144,13 @@ def ecrire_session(seconde: float, isFermee: bool = False) -> None:
                              "parent": f"demo-{PARENTS[i]}" if i in PARENTS else None,
                              "fini": seconde >= depart,
                              "conclusion": CONCLUSIONS.get(i, "ok") if seconde >= depart else None})
+    presents += billet(seconde, debut, journal)
     seul = any(debut <= seconde < fin for debut, fin in TRAVAIL)
     etat = {
         "projet": "Démo",
         "fermee": isFermee,
         "claude": {"personnage": "gestionnaire", "isWorking": seul,
-                   "attente": 0 if seul else sum(not p["fini"] for p in presents),
+                   "attente": 0 if seul else sum(not p["fini"] and not p.get("enAttente") for p in presents),
                    "activity": "Edit PROJET.md", "glyph": "$",
                    "modele": "claude-opus-5-5", "effort": "medium", "reponse": int((debut + 3) * 1000),
                    "contexte": {"tokens": int(240000 + seconde * 900), "window": 1000000,

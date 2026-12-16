@@ -187,7 +187,8 @@ async function publier($: Moteur, isFermee = false): Promise<void> {
       $.clock.now(),
     ])
     // Un agent qui vient de finir reste dix secondes dans le fichier, marqué
-    // « fini » : la page y lit sa conclusion avant de le faire partir.
+    // « fini » : la page y lit sa conclusion avant de le faire partir. Un
+    // rédacteur en attente reste tant que son billet est ouvert (pas de leftAt).
     const etat = {
       projet,
       assistant: ASSISTANT,
@@ -195,7 +196,7 @@ async function publier($: Moteur, isFermee = false): Promise<void> {
       claude: { personnage: personnageDe('claude'), ...m },
       agents: liste
         .filter(a => a.leftAt === undefined || maintenant - a.leftAt < 10000
-          || liste.some(b => b.leftAt === undefined && b.parent === a.id))
+          || liste.some(b => isAuTravail(b) && b.parent === a.id))
         .map(a => ({ ...a, personnage: personnageDe(a.type), fini: a.leftAt !== undefined })),
       limites: ligneLimites(lim, maintenant),
       mesure: lim.length ? mesure : undefined,
@@ -250,6 +251,28 @@ function devinerNotebook(texte: string): string | undefined {
   const m = texte.match(/([\w-]+)\.Notebook/) ?? texte.match(/\b(NBK_\w+)/)
   return m && !GUID.test(m[1]) ? m[1] : undefined
 }
+
+// Un bureau par billet. Le numéro se lit en tête de la description du lancement
+// (« 1605 · rédaction », « 1605 · relecture fond »), sinon dans le chemin du
+// billet cité par le mandat : billets/<chantier>/1605-abrege.md, ou
+// billets/1605-abrege.md, en / comme en \. La clé est le numéro seul : une
+// session ne sert qu'un projet.
+const BILLET_DESCRIPTION = /^\s*(\d{3,5})\s*·/
+const BILLET_CHEMIN = /billets[\/\\](?:[^\/\\\s]+[\/\\])*?(\d{3,5})-[^\/\\\s]*\.md/
+// Le fichier même d'un billet : le gestionnaire le modifie pour le fermer.
+const BILLET_FICHIER = /billets[\/\\](?:[^\/\\]+[\/\\])*?(\d{3,5})-[^\/\\]*\.md$/
+
+function lireBillet(description: string, mandat: string): string | undefined {
+  return description.match(BILLET_DESCRIPTION)?.[1] ?? mandat.match(BILLET_CHEMIN)?.[1]
+}
+
+// Le rédacteur d'un billet reste à son bureau entre son rapport et sa relance.
+// Les autres agents du billet (les relecteurs) partent quand ils ont fini.
+const isRedacteur = (a: Agent): boolean => a.billet !== undefined && /r[ée]dact/i.test(`${a.type} ${a.description}`)
+// Au travail pour vrai : présent, et pas en attente.
+const isAuTravail = (a: Agent): boolean => a.leftAt === undefined && !a.enAttente
+// Un rédacteur qui a rendu son travail : assis, sans outil en main.
+const mettreEnAttente = (a: Agent): Agent => ({ ...a, enAttente: true, activity: undefined, glyph: undefined, permission: false })
 
 // Ce que fait un outil, en quelques mots, et son pictogramme dans la bulle.
 const LIRE = ['Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'ToolSearch']
@@ -378,22 +401,32 @@ function conclure(texte: string): Agent['conclusion'] {
 // agent relancé (SendMessage) revient sans nouveau lancement.
 const connus = new Map<string, Agent>()
 
-// Met un agent dans la liste, à un poste libre. Une seule ligne par agent : la
+// Met un agent dans la liste : au bureau de son billet s'il en a déjà un, sinon
+// à un poste libre, qui devient celui du billet. Une seule ligne par agent : la
 // page ne dessine qu'un avatar par identifiant, mais son panneau lit la liste
-// ligne par ligne, et y montrerait un doublon.
+// ligne par ligne, et y montrerait un doublon. (La page refait ce choix à sa
+// façon : c'est elle qui place les gens.)
 function placer(liste: Agent[], fiche: Agent): Agent[] {
   const autres = liste.filter(a => a.id !== fiche.id)
-  const pris = new Set(autres.filter(a => a.leftAt === undefined).map(a => a.desk))
+  const presents = autres.filter(a => a.leftAt === undefined)
+  const duBillet = fiche.billet === undefined ? undefined : presents.find(a => a.billet === fiche.billet && a.desk >= 0)
+  if (duBillet) return [...autres, { ...fiche, desk: duBillet.desk }]
+  const pris = new Set(presents.map(a => a.desk))
   const libre = Array.from({ length: plan?.postes.length ?? 0 }, (_, i) => i).find(i => !pris.has(i))
   return [...autres, { ...fiche, desk: libre ?? -1 }]
 }
 
-// Un agent qui reprend après être parti revient dans la liste, à un poste
-// libre, comme un nouveau venu. Rend vrai s'il est revenu.
+// Un agent qui reprend après être parti revient dans la liste, au bureau de son
+// billet ou à un poste libre, comme un nouveau venu. Un rédacteur en attente
+// est encore assis : il se remet simplement au travail. Rend vrai s'il a bougé.
 async function revenir($: Moteur, id: string): Promise<boolean> {
   const fiche = connus.get(id)
   if (!fiche) return false
   const liste = await read($, agents)
+  if (liste.some(a => a.id === id && a.leftAt === undefined && a.enAttente)) {
+    await update($, agents, l => l.map(a => (a.id === id ? { ...a, enAttente: undefined } : a)))
+    return true
+  }
   if (liste.some(a => a.id === id && a.leftAt === undefined)) return false
   const maintenant = await $.clock.now()
   await update($, agents, l => placer(l, { ...fiche, enteredAt: maintenant }))
@@ -415,9 +448,21 @@ async function signe($: Moteur, id: string, delta = 0): Promise<void> {
 
 // Ni celui qui attend ta permission, ni celui dont un agent travaille encore.
 function isEndormi(a: Agent, liste: Agent[], maintenant: number): boolean {
-  if (a.permission || liste.some(b => b.leftAt === undefined && b.parent === a.id)) return false
+  if (a.permission || liste.some(b => isAuTravail(b) && b.parent === a.id)) return false
   const s = signes.get(a.id)
   return maintenant - (s?.vu ?? a.enteredAt) > ((s?.enVol ?? 0) > 0 ? PLAFOND : REPOS)
+}
+
+// La fin d'un billet : ses rédacteurs en attente quittent leur bureau, qui se
+// libère. Sans numéro, tous les billets (le gestionnaire finit son tour).
+// Rend vrai si quelqu'un est parti.
+async function liberer($: Moteur, billet?: string): Promise<boolean> {
+  const maintenant = await $.clock.now()
+  const isVise = (a: Agent) => a.enAttente === true && a.leftAt === undefined && (billet === undefined || a.billet === billet)
+  if (!(await read($, agents)).some(isVise)) return false
+  await update($, agents, l => l.map(a => (isVise(a) ? { ...a, enAttente: undefined, leftAt: maintenant } : a)))
+  if (billet !== undefined) await noter($, `▣ billet ${billet} fermé`)
+  return true
 }
 
 export const register: Register = on => {
@@ -508,6 +553,9 @@ export const register: Register = on => {
     // longtemps quittent la liste. Le ménage ne ramène personne : la liste de
     // Claude Code peut garder « au travail » un agent qui a fini. Celui qui
     // reprend pour vrai revient par son tour, sa requête ou son outil.
+    // Un rédacteur en attente ne part qu'à la fermeture de son billet ; un
+    // rédacteur fini sans qu'on l'entende (ou réveillé, puis rendormi) se remet
+    // en attente au lieu de partir : son billet garde son bureau.
     menage?.cancel()
     menage = $.clock.every(3000, () => {
       void (async () => {
@@ -519,9 +567,10 @@ export const register: Register = on => {
         const actifs = new Set(vivants.filter(v => EN_COURS.includes(v.status)).map(v => v.id))
         const suite = liste
           .filter(a => a.leftAt === undefined || maintenant - a.leftAt < 15000)
-          .map(a =>
-            a.leftAt === undefined && (!actifs.has(a.id) || isEndormi(a, liste, maintenant)) ? { ...a, leftAt: maintenant } : a,
-          )
+          .map(a => {
+            if (!isAuTravail(a) || (actifs.has(a.id) && !isEndormi(a, liste, maintenant))) return a
+            return isRedacteur(a) ? mettreEnAttente(a) : { ...a, leftAt: maintenant }
+          })
         if (JSON.stringify(suite) !== JSON.stringify(liste)) {
           await update($, agents, () => suite)
           await publier($)
@@ -630,8 +679,11 @@ export const register: Register = on => {
     if (id) {
       const maintenant = await $.clock.now()
       // Une reprise (SendMessage) repasse ici, avec le même identifiant, et son
-      // événement ne redit pas forcément le type : la fiche connue reste la bonne.
-      const fiche: Agent = connus.get(id) ?? {
+      // événement ne redit pas forcément le type ni le billet : la fiche connue
+      // reste la bonne.
+      const billet = lireBillet(e.description ?? '', e.prompt ?? '')
+      const connu = connus.get(id)
+      const fiche: Agent = connu ? { ...connu, billet: connu.billet ?? billet } : {
         id,
         type: e.subagentType,
         description: e.description,
@@ -639,14 +691,18 @@ export const register: Register = on => {
         enteredAt: maintenant,
         notebook: devinerNotebook(`${e.description} ${e.prompt}`),
         parent: e.parentAgentId,
+        billet,
       }
       connus.set(id, fiche)
       await signe($, id)
       await noter($, `→ ${nomDe(fiche.type)} · ${e.description || fiche.description}`)
       // L'agent tourne déjà : sa première action a pu le remettre dans la liste
-      // (revenir). Il garde alors sa place.
+      // (revenir). Il garde alors sa place. Un rédacteur relancé est souvent
+      // encore assis, en attente : il se remet au travail sur place.
       await update($, agents, liste =>
-        liste.some(a => a.id === id && a.leftAt === undefined) ? liste : placer(liste, { ...fiche, enteredAt: maintenant }),
+        liste.some(a => a.id === id && a.leftAt === undefined)
+          ? liste.map(a => (a.id === id ? { ...a, billet: a.billet ?? fiche.billet, enAttente: undefined } : a))
+          : placer(liste, { ...fiche, enteredAt: maintenant }),
       )
       await publier($)
     }
@@ -681,9 +737,13 @@ export const register: Register = on => {
       const maintenant = await $.clock.now()
       const conclu = conclusion === 'erreurs' ? ' · erreurs' : conclusion === 'remarques' ? ' · remarques' : ''
       await noter($, `✓ ${qui(e.agentId)} fini${conclu}`)
+      // Le rédacteur d'un billet reste assis à son bureau jusqu'à sa relance ou
+      // la fermeture du billet ; les autres partent.
       await update($, agents, liste =>
         liste.map(a =>
-          a.id === e.agentId && a.leftAt === undefined ? { ...a, leftAt: maintenant, conclusion } : a,
+          a.id === e.agentId && a.leftAt === undefined
+            ? isRedacteur(a) ? { ...mettreEnAttente(a), conclusion } : { ...a, leftAt: maintenant, conclusion }
+            : a,
         ),
       )
     }
@@ -756,6 +816,18 @@ export const register: Register = on => {
 
       return journaliser(r)
     }
+    // Le gestionnaire modifie le fichier d'un billet : il le ferme (ou en ferme
+    // une section). Le bureau du billet se libère une fois l'écriture faite.
+    const fichier = (e as unknown as { file_path?: unknown }).file_path
+    const ferme = isPrincipal && (e.tool === 'Edit' || e.tool === 'Write') && typeof fichier === 'string'
+      ? fichier.match(BILLET_FICHIER)?.[1]
+      : undefined
+    if (ferme !== undefined) {
+      const r = await next(e)
+      if (!r.isError && (await liberer($, ferme))) await publier($)
+
+      return journaliser(r)
+    }
     if (!isPrincipal || e.tool !== 'Agent') return journaliser(await suivre(e))
 
     // Le gestionnaire attend (et fume) pendant qu'un agent qu'il a lancé travaille.
@@ -803,8 +875,12 @@ export const register: Register = on => {
 
   // Claude veut finir son tour. Une seule relance : stop_hook_active dit que
   // cette fin vient déjà d'une relance, et Claude rend alors la main pour de bon.
+  // Sa fin de tour ferme aussi les billets : les rédacteurs encore en attente
+  // partent, et leurs bureaux se libèrent. Ils ne comptent pas comme des agents
+  // au travail : le rappel d'étapes vient quand même.
   on('classic.Stop', async ($, e, next) => {
-    const isAttente = (await read($, agents)).some(a => a.leftAt === undefined)
+    if ((e as unknown as { agent_id?: string }).agent_id === undefined && (await liberer($))) await publier($)
+    const isAttente = (await read($, agents)).some(isAuTravail)
     const isRappel = aTravaille && !isAttente && !e.stop_hook_active && (await read($, etapes)).etapes.some(x => x.etat !== 'fait')
     aTravaille = false
     const r = await next(e)
@@ -828,7 +904,7 @@ export const register: Register = on => {
         {presents.map(a => (
           <Text>
             {personnageDe(a.type)} · {a.type}
-            {a.notebook ? ` · ${a.notebook}` : ''} ({a.description}) : {a.activity ?? 'arrive'}
+            {a.notebook ? ` · ${a.notebook}` : ''} ({a.description}) : {a.enAttente ? 'attend sa relance' : (a.activity ?? 'arrive')}
           </Text>
         ))}
         <Text dimColor>La ville : {ADRESSE}</Text>

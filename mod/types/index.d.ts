@@ -10,6 +10,13 @@ export type Agent = {
   notebook?: string
   // L'agent qui l'a lancé (un rédacteur qui appelle son auditeur), s'il y en a un.
   parent?: string
+  // Le numéro du billet qu'il sert (« 1605 »), lu au lancement. Tous les agents
+  // d'un billet vont au même bureau : le rédacteur l'occupe, les relecteurs le visitent.
+  billet?: string
+  // Un rédacteur qui a rendu son travail, mais dont le billet est encore ouvert :
+  // il reste assis, sans travailler, jusqu'à sa relance ou la fermeture du billet.
+  // Il n'est pas parti (pas de leftAt), mais il ne compte pas comme au travail.
+  enAttente?: boolean
   // Sa conclusion, lue sur la ligne « Bilan » de sa réponse finale : des ⛔, des ⚠ seulement, ou rien.
   conclusion?: 'ok' | 'remarques' | 'erreurs'
   // Contrôles mécaniques lancés, et le verdict de chacun, dans l'ordre.

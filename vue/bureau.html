@@ -297,16 +297,19 @@ function relireSessions() {
 const A_LA_COPIEUSE = ['copie', 'imprime', 'verdict', 'retour']
 const EN_POSTE = ['entre', 'prend', 'va', 'assis', ...A_LA_COPIEUSE]
 
-// Une place pour un nouveau venu. Un agent lancé par un autre agent encore au
-// travail (l'auditeur qu'un rédacteur appelle) marche jusqu'au bureau de
-// celui-ci et se tient debout à côté : c'est un visiteur. Deux au plus par
-// bureau (relecteurs de forme et de fond), le second un pas plus loin dans
-// l'allée. Les autres prennent le premier bureau libre, et passent d'abord
+// Une place pour un nouveau venu. Un bureau par billet : un agent dont le
+// billet a déjà un occupant (son rédacteur, assis même en attente de sa relance)
+// marche jusqu'à ce bureau et se tient debout à côté : c'est un visiteur. Sans
+// billet, comme avant : l'hôte est l'agent qui l'a lancé (l'auditeur qu'un
+// rédacteur appelle). Deux visiteurs au plus par bureau (relecteurs de forme et
+// de fond), le second un pas plus loin dans l'allée. Les autres prennent le
+// premier bureau libre, qui devient celui de leur billet, et passent d'abord
 // chez le gestionnaire.
 const VISITEURS_MAX = 2
 function attribuer(s, a) {
   const presents = [...s.acteurs.values()].filter(x => EN_POSTE.includes(x.phase))
-  const hote = a.parent && s.acteurs.get(a.parent)
+  const hote = (a.billet && presents.find(x => x.billet === a.billet && x.role === 'occupant'))
+    || (a.parent && s.acteurs.get(a.parent))
   if (hote && EN_POSTE.includes(hote.phase) && hote.role === 'occupant') {
     const rangs = new Set(presents.filter(x => x.role === 'visiteur' && x.desk === hote.desk).map(x => x.rang))
     const rang = Array.from({ length: VISITEURS_MAX }, (_, i) => i).find(i => !rangs.has(i))
@@ -337,7 +340,8 @@ function reserver(s, a, maintenant) {
 }
 
 // Le mod garde un agent fini dix secondes dans son fichier, avec sa conclusion.
-const enCours = etat => etat.agents.filter(a => !a.fini)
+// Un rédacteur en attente de sa relance est là, assis, mais ne travaille pas.
+const enCours = etat => etat.agents.filter(a => !a.fini && !a.enAttente)
 
 // ----------------------------------------------------------- les signaux
 // Quand une session t'attend (une permission, ou Claude a fini et attend ta
@@ -463,6 +467,8 @@ function appliquer(id) {
       connu.glyph = a.glyph
       connu.permission = a.permission
       connu.notebook = a.notebook
+      connu.billet = a.billet
+      connu.enAttente = a.enAttente
       connu.verdicts = a.verdicts ?? []
       // Chaque contrôle lancé est un aller-retour à la photocopieuse, fait dès
       // qu'il est assis, dans l'ordre.
@@ -477,6 +483,8 @@ function appliquer(id) {
       personnage: a.personnage,
       type: a.type,
       notebook: a.notebook,
+      billet: a.billet,
+      enAttente: a.enAttente,
       desk: place.desk,
       role: place.role,
       rang: place.rang ?? 0,
@@ -1069,16 +1077,19 @@ function dessinerBureau(s, t) {
   })
 
   // Les bureaux : l'animation suit le travail de celui qui est là. Le
-  // visiteur (l'auditeur) a la priorité : on voit son tampon.
+  // visiteur (l'auditeur) a la priorité : on voit son tampon. Un rédacteur en
+  // attente de sa relance ne travaille pas : son bureau est au repos.
   plan.postes.forEach((p, i) => {
-    const ici = acteurs.filter(a => a.desk === i && a.phase === 'assis')
+    const ici = acteurs.filter(a => a.desk === i && a.phase === 'assis' && !a.enAttente)
     const travailleur = ici.find(a => a.role === 'visiteur') ?? ici[0]
     const img = imageDecor('poste', travailleur ? activiteDe(travailleur.type) : 'inactif', t)
     if (img) ajouter((p.y + 1) * T + 0.5, () => ctx.drawImage(img, p.x * T, (p.y + 1) * T - img.height))
-    const notebook = acteurs.find(a => a.desk === i && EN_POSTE.includes(a.phase) && a.notebook)?.notebook
+    // L'étiquette : le numéro du billet, puis le notebook (« 1605 · NBK_X »).
+    const presents = acteurs.filter(a => a.desk === i && EN_POSTE.includes(a.phase))
+    const texte = [presents.find(a => a.billet)?.billet, presents.find(a => a.notebook)?.notebook].filter(Boolean).join(' · ')
     // Sur le devant du bureau, comme une plaque : dessous, elle cacherait la
     // tête de l'employé de la rangée suivante.
-    if (notebook) etiquettes.push({ classe: 'notebook', texte: notebook, x: p.x * T + 16, y: (p.y + 1) * T - 7 })
+    if (texte) etiquettes.push({ classe: 'notebook', texte, x: p.x * T + 16, y: (p.y + 1) * T - 7 })
   })
   etiqueter(etiquettes)
 
@@ -1103,8 +1114,9 @@ function dessinerBureau(s, t) {
       else if (a.conclusion === 'remarques') ajouter(1e6, () => bulle('😐', p.x, p.y, '#f2b33d', '#2b1d16'))
       else ajouter(1e6, () => bulle('✓', p.x, p.y, '#ffffff', '#2e9e46'))
     } else if (a.phase === 'assis') {
+      // En attente de sa relance : assis, immobile ; le mod lui a ôté sa bulle.
       const p = placeDe(a)
-      ajouter(p.y + 16, () => dessinerPerso(a.personnage, 'bas', 0, p.x, p.y - frappe))
+      ajouter(p.y + 16, () => dessinerPerso(a.personnage, 'bas', 0, p.x, p.y - (a.enAttente ? 0 : frappe)))
       // La bulle à côté de la tête : au-dessus, elle cacherait le bureau d'en haut.
       ajouter(1e6, () => a.permission ? bulle('✋', p.x + 4, p.y + 8, AMBRE) : bulle(a.glyph, p.x + 4, p.y + 8))
     } else if (a.phase === 'imprime' || a.phase === 'verdict') {
@@ -1375,7 +1387,8 @@ function carteAgent(a, session) {
       celluleCout(a.jetons, a.modele, 'agent', session),
     ], ...rangsDetail(a.jetons, a.modele, 'agent')],
     fait: a.permission ? "attend ta permission"
-      : [duree(Date.now() - a.enteredAt), a.notebook, a.activity ?? 'arrive'].filter(Boolean).join(' · '),
+      : [duree(Date.now() - a.enteredAt), a.billet, a.notebook, a.enAttente ? 'attend sa relance' : (a.activity ?? 'arrive')]
+        .filter(Boolean).join(' · '),
   }
 }
 
@@ -1596,14 +1609,22 @@ function ecrireInfos() {
     blocs.push(...ficheDepot(s.etat.depot))
     // Une section, comme un notebook : le gestionnaire en tête, puis
     // chaque agent qu'il a lancé (un filet plein), ses relecteurs sous lui (•••).
-    // Un agent parti dont un relecteur travaille encore reste, en pâle.
+    // Le chef d'un agent : celui qui l'a lancé, sinon le rédacteur de son billet
+    // (le gestionnaire lance lui-même les relecteurs d'un billet).
+    // Un agent parti dont un relecteur travaille encore reste, en pâle, comme
+    // un rédacteur en attente de sa relance.
     const tous = s.etat.agents
     const actifs = enCours(s.etat)
     const lignes = [{ ...carteGestionnaire(c, gestionnaire, s.etat.assistant), separateur: 'double' }]
+    const isRedacteur = a => a.billet && /r[ée]dact/i.test(`${a.type} ${a.description}`)
+    const chefDe = (a, liste) => liste.find(p => p.id === a.parent)
+      ?? (a.billet && !isRedacteur(a) ? liste.find(p => p.id !== a.id && p.billet === a.billet && isRedacteur(p)) : undefined)
+    const visibles = tous.filter(a => !a.fini || actifs.some(b => chefDe(b, tous)?.id === a.id))
+    const enfantsDe = chef => actifs.filter(b => chefDe(b, visibles)?.id === chef.id)
     // Les agents qu'un agent a lancés, dans leur boîte (et ceux qu'ils lancent, dans la leur).
     const sous = (parent, profondeur) => {
       const enfants = []
-      for (const e of actifs.filter(b => b.parent === parent.id)) {
+      for (const e of enfantsDe(parent)) {
         enfants.push({ ...carteAgent(e, c.cout), separateur: 'points' })
         const petits = profondeur < 3 ? sous(e, profondeur + 1) : []
         if (petits.length) enfants.push({ groupe: 'relecteurs', lignes: petits })
@@ -1611,13 +1632,12 @@ function ecrireInfos() {
       return enfants
     }
     const sousAgents = []
-    const visibles = tous.filter(a => !a.fini || actifs.some(b => b.parent === a.id))
-    for (const r of visibles.filter(a => !visibles.some(p => p.id === a.parent))) {
-      const n = actifs.filter(b => b.parent === r.id).length
+    for (const r of visibles.filter(a => !chefDe(a, visibles))) {
+      const n = enfantsDe(r).length
       const replie = replies.has(r.id)
       const carte = carteAgent(r, c.cout)
       if (n) carte.titre = `${replie ? '▸' : '▾'} ${carte.titre}${replie ? ` (${n})` : ''}`
-      sousAgents.push({ ...carte, separateur: 'filet', classe: r.fini ? 'pale' : '', bascule: n ? r.id : null })
+      sousAgents.push({ ...carte, separateur: 'filet', classe: r.fini || r.enAttente ? 'pale' : '', bascule: n ? r.id : null })
       if (n && !replie) sousAgents.push({ groupe: 'relecteurs', lignes: sous(r, 1) })
     }
     if (sousAgents.length) lignes.push({ groupe: 'agents', lignes: sousAgents })
