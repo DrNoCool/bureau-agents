@@ -30,7 +30,8 @@ const cleEtapes = () => `etapes:${racine ?? projet}`
 // Ce qui garde la liste à jour sans que la personne ait à le demander : une
 // consigne dans le prompt système, et un rappel en fin de tour. Le rappel ne
 // vient que si le tour a changé quelque chose (fichier modifié, agent lancé,
-// commit) sans passer par l'outil, et qu'il reste des étapes ouvertes.
+// commit) sans passer par l'outil, qu'il reste des étapes ouvertes, et qu'aucun
+// agent ne travaille encore : un tour d'attente ne change pas la liste.
 const CONSIGNE_ETAPES =
   "Liste d'étapes du bureau : dès qu'un travail compte plusieurs étapes, crée la liste avec l'outil etapes avant de commencer. " +
   "Tiens-la à jour au fil du travail : en_cours quand tu entames une étape, fait dès qu'elle est finie, et ajoute ou retire les étapes qui changent. " +
@@ -803,7 +804,8 @@ export const register: Register = on => {
   // Claude veut finir son tour. Une seule relance : stop_hook_active dit que
   // cette fin vient déjà d'une relance, et Claude rend alors la main pour de bon.
   on('classic.Stop', async ($, e, next) => {
-    const isRappel = aTravaille && !e.stop_hook_active && (await read($, etapes)).etapes.some(x => x.etat !== 'fait')
+    const isAttente = (await read($, agents)).some(a => a.leftAt === undefined)
+    const isRappel = aTravaille && !isAttente && !e.stop_hook_active && (await read($, etapes)).etapes.some(x => x.etat !== 'fait')
     aTravaille = false
     const r = await next(e)
 
